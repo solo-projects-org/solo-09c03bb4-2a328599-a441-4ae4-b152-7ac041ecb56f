@@ -1,0 +1,2 @@
+# The service uses only the Python 3.11 standard library.
+# No third-party packages are required to run or test it.
