@@ -39,6 +39,18 @@ class IncrementalUTF8:
     def pending(self):
         return len(self._buf)
 
+    def clone(self):
+        """Return an independent copy of the decoder state.
+
+        The pending buffer is at most three bytes, so a snapshot is O(1)
+        and can be used to roll back an aborted request body.
+        """
+        other = IncrementalUTF8()
+        other._buf = bytearray(self._buf)
+        other._need = self._need
+        other._had_invalid = self._had_invalid
+        return other
+
     def feed(self, data):
         """Decode one chunk; return the fully decoded Python str fragment.
 

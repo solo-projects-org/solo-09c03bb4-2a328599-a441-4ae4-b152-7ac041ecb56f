@@ -207,18 +207,42 @@ class Handler(BaseHTTPRequestHandler):
         if length < 0:
             self._error(400, "invalid Content-Length")
             return
+        # One HTTP request is one transaction: if the body ends early,
+        # undo everything it fed so a re-sent block behaves exactly as if
+        # the aborted request had never happened.
+        checkpoint = sess.begin_request()
+        if checkpoint is None:
+            # Session already failed or closed: reject without touching it.
+            try:
+                sess.ingest(b"")
+            except session_mod.SessionError as exc:
+                self._error(exc.status, str(exc))
+            return
         remaining = length
         try:
             while remaining:
-                chunk = self.rfile.read(min(BODY_CHUNK, remaining))
+                # read1 returns as soon as *some* bytes are available, so a
+                # paused upload still makes its already-received masks
+                # visible to concurrent trimap requests, and the buffer
+                # never grows past one chunk.
+                chunk = self.rfile.read1(min(BODY_CHUNK, remaining))
                 if not chunk:
-                    raise session_mod.SessionError(
-                        "request body shorter than Content-Length")
+                    sess.rollback_request(checkpoint)
+                    self._error(400, "request body shorter than Content-Length")
+                    return
                 sess.ingest(chunk)
                 remaining -= len(chunk)
         except session_mod.SessionError as exc:
+            # Parser/semantic failure: the session is already marked
+            # failed and keeps the masks committed before this request.
             self._error(exc.status, str(exc))
             return
+        except Exception:
+            # Never leave the session half-mutated by an unexpected error.
+            sess.rollback_request(checkpoint)
+            self._error(500, "internal error while ingesting block")
+            return
+        sess.commit_request(checkpoint)
         self._send_json(202, {"accepted_bytes": length,
                               "mask_count": sess.mask_count})
 

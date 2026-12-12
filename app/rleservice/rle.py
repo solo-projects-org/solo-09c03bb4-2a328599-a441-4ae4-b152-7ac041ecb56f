@@ -73,6 +73,34 @@ def iter_index(index_path):
             seq += 1
 
 
+def copy_records(src_masks, records, dst_masks_path, dst_index_path):
+    """Copy selected mask payloads into a self-contained frozen image.
+
+    ``records`` is an iterable of (offset, n_runs) into *src_masks*.  The
+    destination gets its own run payload file plus an index whose offsets
+    point into that copy.  Streaming is done in fixed-size chunks, so
+    memory stays bounded regardless of image size or mask count.
+    """
+    new_records = []
+    with open(dst_masks_path, "wb") as out:
+        written = 0
+        for offset, n_runs in records:
+            src_masks.seek(offset)
+            remaining = n_runs * _RUN.size
+            while remaining:
+                chunk = src_masks.read(min(_READ_CHUNK * _RUN.size,
+                                           remaining))
+                if len(chunk) != min(_READ_CHUNK * _RUN.size, remaining):
+                    raise RLEError("truncated mask payload")
+                out.write(chunk)
+                remaining -= len(chunk)
+            new_records.append((written, n_runs))
+            written += n_runs * _RUN.size
+    with open(dst_index_path, "wb") as f:
+        for offset, n_runs in new_records:
+            f.write(_REC.pack(offset, n_runs))
+
+
 def iter_runs(masks_file, offset, n_runs):
     """Yield run lengths for one mask, streaming from disk."""
     masks_file.seek(offset)

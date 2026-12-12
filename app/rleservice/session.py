@@ -8,11 +8,23 @@ Each session owns a directory::
         index.bin      # 16-byte (offset, n_runs) records, one per mask
         images/<n>/
             markers.json   # frozen foreground/background points
-            masks.bin      # frozen (offset, n_runs) subset of index.bin
+            masks.bin      # private copy of the matching run payloads
+            index.bin      # 16-byte (offset, n_runs) records into the copy
 
 Committed masks and generated images are immutable: later ingestion or
 new trimap requests never touch files that already exist, so old images
-stay bit-identical forever.
+stay bit-identical forever.  Image directories hold their *own* copies
+of the run payloads (not offsets into ``masks.bin``), so an aborted
+upload that truncates ``masks.bin`` back to its pre-request size can
+never change pixels of images already handed out.
+
+Uploads are request-scoped transactions: an HTTP block request that ends
+before its declared ``Content-Length`` is rolled back to the exact
+parser / file state from before the request, so retrying the block (or
+sending any equivalent suffix) behaves as if the failed attempt never
+happened.  Masks committed by the failed request stay visible to trimap
+requests issued while it is still streaming (their bytes were copied on
+image creation), but are gone from the session after rollback.
 """
 
 import json
@@ -55,6 +67,36 @@ class _RLEBuilder:
         self.root_seen = False
         self.cur = None          # dict for the mask object in progress
         self._writer = None
+
+    # -- request rollback support ----------------------------------------
+    def snapshot(self):
+        """Copy the builder state; O(1) unless a field array is open."""
+        cur = None
+        if self.cur is not None:
+            cur = dict(self.cur)
+            if cur.get("size") is not None:
+                cur["size"] = list(cur["size"])
+        writer = None
+        if self._writer is not None:
+            writer = (self._writer.offset, self._writer.n_runs,
+                      self._writer.total)
+        return (self.root_seen, cur, writer)
+
+    def restore(self, snap):
+        root_seen, cur, writer = snap
+        self.root_seen = root_seen
+        self.cur = None
+        if cur is not None:
+            self.cur = dict(cur)
+            if self.cur.get("size") is not None:
+                self.cur["size"] = list(self.cur["size"])
+        self._writer = None
+        if writer is not None:
+            offset, n_runs, total = writer
+            w = rle.MaskWriter(self.s.masks_file, offset)
+            w.n_runs = n_runs
+            w.total = total
+            self._writer = w
 
     # -- containers -------------------------------------------------------
     def begin_array(self, path):
@@ -201,7 +243,7 @@ class Session:
         self.error = None
         self.mask_count = 0
         self.image_count = 0
-        self._logical_size = 0       # bytes written to masks.bin so far
+        self._logical_size = 0       # bytes committed to masks.bin so far
         builder = _RLEBuilder(self)
         self.parser = SAXParser(builder)
 
@@ -226,6 +268,59 @@ class Session:
             except (JSONError, rle.RLEError, UnicodeError) as exc:
                 self._fail(exc)
                 raise SessionError(str(exc))
+
+    # -- request-scoped transactions -------------------------------------
+    def begin_request(self):
+        """Mark the start of one /blocks HTTP request.
+
+        Returns an opaque checkpoint.  Everything the request appends can
+        be undone with :meth:`rollback_request`, restoring exactly the
+        state before the request even if it stopped mid-number, mid
+        string or mid escape sequence.
+        """
+        with self.lock:
+            if self.state in ("failed", "closed"):
+                return None
+            parser_snap = self.parser.snapshot()
+            builder_snap = self.parser.builder.snapshot()
+            self.masks_file.flush()
+            self.index_file.flush()
+            return (parser_snap, builder_snap, self._logical_size,
+                    self.mask_count, self.masks_file.tell(),
+                    self.index_file.tell(), self.state, self.error)
+
+    def rollback_request(self, checkpoint):
+        """Undo every effect of the current (aborted) block request."""
+        if checkpoint is None:
+            return
+        parser_snap, builder_snap, logical_size, mask_count, \
+            masks_end, index_end, state, error = checkpoint
+        with self.lock:
+            # Completely undo the parse: parser state, partially written
+            # mask payload and any mask records committed by this request.
+            self.parser.restore(parser_snap)
+            self.parser.builder.restore(builder_snap)
+            # Discard the uncommitted tail (including whole masks this
+            # request committed) and resume appending at the pre-request
+            # end.  Runs of a mask that was already in progress before
+            # the request live below masks_end and are preserved; the
+            # restored writer continues after them.
+            self.masks_file.flush()
+            self.masks_file.truncate(masks_end)
+            self.masks_file.seek(masks_end)
+            self._logical_size = logical_size
+            self.mask_count = mask_count
+            self.index_file.truncate(index_end)
+            self.index_file.seek(0, os.SEEK_END)
+            self.state = state
+            self.error = error
+
+    def commit_request(self, checkpoint):
+        """Keep a fully received request's effects; flush for the next one."""
+        if checkpoint is None:
+            return
+        with self.lock:
+            self.masks_file.flush()
 
     def finish(self):
         with self.lock:
@@ -293,14 +388,24 @@ class Session:
                        all(bits[p] == 0 for p in bg_set):
                         matched.append((offset, n_runs))
 
-            if not matched:
-                os.rmdir(img_dir)
-                self.image_count -= 1
-                raise NoMatch("no mask matches all marker points")
+                if not matched:
+                    os.rmdir(img_dir)
+                    self.image_count -= 1
+                    raise NoMatch("no mask matches all marker points")
 
-            with open(os.path.join(img_dir, "masks.bin"), "wb") as f:
-                for offset, n_runs in matched:
-                    f.write(rle._REC.pack(offset, n_runs))
+                # Copy the matching run payloads into the image's own files
+                # so the image never depends on masks.bin staying put:
+                # later uploads (including rolled-back ones) cannot change
+                # it, and reading it takes no session-wide lock, so a
+                # paused upload can still be served from the masks that
+                # have already been received.
+                tmp_masks = os.path.join(img_dir, "masks.tmp")
+                tmp_index = os.path.join(img_dir, "index.tmp")
+                rle.copy_records(mf, matched, tmp_masks, tmp_index)
+            # Publish the payload atomically so concurrent readers never
+            # observe a half-written image directory.
+            os.replace(tmp_index, os.path.join(img_dir, "index.bin"))
+            os.replace(tmp_masks, os.path.join(img_dir, "masks.bin"))
             with open(os.path.join(img_dir, "markers.json"), "w") as f:
                 json.dump({"foreground": fg_points,
                            "background": bg_points}, f)
@@ -319,16 +424,18 @@ class Session:
             raise SessionError("region extends beyond image bounds")
         img_dir = os.path.join(self.dir, "images", "%06d" % image_no)
         img_masks = os.path.join(img_dir, "masks.bin")
-        if not os.path.isfile(img_masks):
+        img_index = os.path.join(img_dir, "index.bin")
+        if not (os.path.isfile(img_masks) and os.path.isfile(img_index)):
             raise SessionError("image %d not found" % image_no, 404)
         records = []
-        with open(img_masks, "rb") as f:
+        with open(img_index, "rb") as f:
             data = f.read()
         if len(data) % rle._REC.size:
             raise SessionError("corrupt image index", 500)
         for i in range(0, len(data), rle._REC.size):
             records.append(rle._REC.unpack_from(data, i))
-        with open(self.masks_path, "rb", buffering=0) as mf:
+        # The image owns its payload copy, so no session lock is needed.
+        with open(img_masks, "rb", buffering=0) as mf:
             return rle.region_trimap(mf, records, self.height, self.width,
                                      x, y, rect_w, rect_h)
 

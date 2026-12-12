@@ -57,6 +57,14 @@ class _Frame:
         self.expect_key = kind == "{"
 
 
+class _Snapshot:
+    """O(1 + current token) copy of parser state for request rollback."""
+
+    __slots__ = ("utf8", "stack", "path", "finished", "state", "sub",
+                 "chars", "num", "lit_first", "lit_have", "high_surrogate",
+                 "escape_pending", "u_pending", "u_chars")
+
+
 class SAXParser:
     def __init__(self, builder):
         self.builder = builder
@@ -94,6 +102,55 @@ class SAXParser:
             raise JSONError(str(exc)) from exc
         if not self.finished or self.stack or self.sub is not None:
             raise JSONError("truncated JSON document")
+
+    # -- rollback support -------------------------------------------------
+    def snapshot(self):
+        """Capture the parser state so an aborted request can be undone.
+
+        Cost is proportional to the in-progress string token (which is
+        capped at MAX_STRING_CHARS) and the stack (capped at MAX_DEPTH),
+        never to the document as a whole.  The builder's own state must
+        be snapshotted separately by the caller.
+        """
+        snap = _Snapshot()
+        snap.utf8 = self.utf8.clone()
+        snap.stack = [(f.kind, f.count, f.expect_key) for f in self.stack]
+        snap.path = list(self.path)
+        snap.finished = self.finished
+        snap.state = self.state
+        snap.sub = self.sub
+        snap.chars = list(self._chars)
+        snap.num = bytearray(self._num)
+        snap.lit_first = self._lit_first
+        snap.lit_have = self._lit_have
+        snap.high_surrogate = self._high_surrogate
+        snap.escape_pending = self._escape_pending
+        snap.u_pending = self._u_pending
+        # _u_chars is the same mutable list the parser may append to while
+        # resuming a split \u escape, so the snapshot needs its own copy.
+        snap.u_chars = (list(self._u_chars)
+                        if self._u_chars is not None else None)
+        return snap
+
+    def restore(self, snap):
+        """Roll back to a snapshot taken with :meth:`snapshot`."""
+        self.utf8 = snap.utf8.clone()
+        self.stack = [_Frame(kind) for kind, _count, _ek in snap.stack]
+        for frame, (_kind, count, expect_key) in zip(self.stack, snap.stack):
+            frame.count = count
+            frame.expect_key = expect_key
+        self.path = list(snap.path)
+        self.finished = snap.finished
+        self.state = snap.state
+        self.sub = snap.sub
+        self._chars = list(snap.chars)
+        self._num = bytearray(snap.num)
+        self._lit_first = snap.lit_first
+        self._lit_have = snap.lit_have
+        self._high_surrogate = snap.high_surrogate
+        self._escape_pending = snap.escape_pending
+        self._u_pending = snap.u_pending
+        self._u_chars = snap.u_chars
 
     @property
     def depth(self):
